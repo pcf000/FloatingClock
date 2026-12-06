@@ -28,3 +28,6 @@ Sorry.
 
 Build by running build.sh to make a FloatingClock.app bundle, and move
 the bundle under /Applications or /Applications/Utilities.
+
+I've successfully run it under macOS 27 and 13, as a test user, and it
+hasn't complained.  I don't know how that'll translate to public use.

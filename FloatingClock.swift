@@ -1,20 +1,54 @@
 // FloatingClock.swift
-// Analog always-on-top clock for macOS 12+ (native on Apple silicon and Intel).
+// A floating analog or digital clock with a menu bar menu.
+// Requires macOS 12+ (Launch at Login needs 13+). Native on Apple silicon and Intel.
 //
-// Build:   swiftc -O FloatingClock.swift -o FloatingClock
-// Run:     ./FloatingClock
-//
-// Universal binary:
-//   swiftc -O -target arm64-apple-macos12   FloatingClock.swift -o clock-arm64
-//   swiftc -O -target x86_64-apple-macos12  FloatingClock.swift -o clock-x86
-//   lipo -create clock-arm64 clock-x86 -output FloatingClock
+// Build the app bundle:  sh build.sh
+// Or just the binary:    swiftc -O FloatingClock.swift -o FloatingClock
 
 import SwiftUI
 import AppKit
 import ServiceManagement
 import UniformTypeIdentifiers
 
-// MARK: - Stored colors
+// MARK: - Preferences
+
+/// UserDefaults keys. Values the app reads outside SwiftUI views are registered in
+/// AppDelegate; the @AppStorage defaults in the views must match those.
+enum Pref {
+    // Layout and behavior
+    static let clockSize = "clockSize"
+    static let clockStyle = "clockStyle"            // "analog" or "digital"
+    static let windowLayer = "windowLayer"          // "floating", "normal" or "desktop"
+    static let allSpaces = "allSpaces"
+    static let hideMenuBarIcon = "hideMenuBarIcon"
+
+    // What to show
+    static let showSeconds = "showSeconds"
+    static let showMinuteMarks = "showMinuteMarks"
+    static let showBorder = "showBorder"
+    static let showDay = "showDay"
+    static let showDate = "showDate"
+    static let dateDayOnly = "dateDayOnly"
+    static let showAMPM = "showAMPM"
+    static let showTimeZone = "showTimeZone"
+    static let hourMarks = "hourMarks"              // "lines", "dots", "numbers" or "roman"
+    static let use24Hour = "use24Hour"
+    static let digitalBold = "digitalBold"
+    static let textFont = "textFont"                // a system style or a font family name
+    static let secondZone = "secondZone"            // time zone identifier; "" = off
+
+    // Colors
+    static let faceColor = "faceColor"
+    static let faceOpacity = "faceOpacity"
+    static let useFaceImage = "useFaceImage"
+    static let faceImagePath = "faceImagePath"
+    static let handColor = "handColor"
+    static let handOpacity = "handOpacity"
+    static let secondColor = "secondColor"
+    static let markColor = "markColor"
+    static let textColor = "textColor"
+    static let zoneColor = "zoneColor"
+}
 
 /// An sRGB color that can live in UserDefaults (via @AppStorage) as "r,g,b".
 struct StoredColor: RawRepresentable, Equatable {
@@ -49,8 +83,6 @@ struct StoredColor: RawRepresentable, Equatable {
     static let red = StoredColor(red: 0.9, green: 0.1, blue: 0.1)
 }
 
-// MARK: - Face image cache
-
 /// Loads the chosen face image once instead of on every redraw.
 enum FaceImageCache {
     private static var cachedPath: String?
@@ -67,50 +99,66 @@ enum FaceImageCache {
 
 // MARK: - Clock drawing
 
+private let fullCircle = 2 * Double.pi
+
+/// Geometry of the clock, shared by all drawing routines.
+private struct Dial {
+    let center: CGPoint
+    let radius: CGFloat   // radius of the face
+    let side: CGFloat     // overall clock size; line widths and text scale with it
+
+    /// A point `fraction` of the radius away from the center, at `angle`
+    /// (radians clockwise from 12 o'clock).
+    func point(_ angle: Double, _ fraction: CGFloat) -> CGPoint {
+        CGPoint(x: center.x + CGFloat(sin(angle)) * radius * fraction,
+                y: center.y - CGFloat(cos(angle)) * radius * fraction)
+    }
+
+    /// A point on the vertical axis, `fraction` of the radius below the center
+    /// (negative = above), plus `line` rows of small text further down.
+    func below(_ fraction: CGFloat, line: Int = 0) -> CGPoint {
+        CGPoint(x: center.x, y: center.y + radius * fraction + CGFloat(line) * side * 0.085)
+    }
+}
+
 struct ClockFace: View {
-    @AppStorage("showSeconds") private var showSeconds = true
-    @AppStorage("faceColor") private var faceColor = StoredColor.white
-    @AppStorage("faceOpacity") private var faceOpacity = 1.0
-    @AppStorage("useFaceImage") private var useFaceImage = false
-    @AppStorage("faceImagePath") private var faceImagePath = ""
-    @AppStorage("handColor") private var handColor = StoredColor.black
-    @AppStorage("handOpacity") private var handOpacity = 1.0
-    @AppStorage("secondColor") private var secondColor = StoredColor.black
-    @AppStorage("markColor") private var markColor = StoredColor.black
-    @AppStorage("textColor") private var textColor = StoredColor.black
-    @AppStorage("textFont") private var textFont = "rounded"
-    @AppStorage("secondZone") private var secondZone = ""   // time zone identifier; "" = off
-    @AppStorage("zoneColor") private var zoneColor = StoredColor.red
-    @AppStorage("hourMarks") private var hourMarks = "lines"   // "lines", "dots", "numbers"
-    @AppStorage("showMinuteMarks") private var showMinuteMarks = true
-    @AppStorage("showBorder") private var showBorder = true
-    @AppStorage("showDay") private var showDay = false
-    @AppStorage("showDate") private var showDate = false
-    @AppStorage("dateDayOnly") private var dateDayOnly = false
-    @AppStorage("showAMPM") private var showAMPM = false
-    @AppStorage("showTimeZone") private var showTimeZone = false
-    @AppStorage("clockStyle") private var clockStyle = "analog"   // "analog" or "digital"
-    @AppStorage("use24Hour") private var use24Hour = false
-    @AppStorage("digitalBold") private var digitalBold = false
+    @AppStorage(Pref.clockStyle) private var clockStyle = "analog"
+    @AppStorage(Pref.use24Hour) private var use24Hour = false
+    @AppStorage(Pref.digitalBold) private var digitalBold = false
+
+    @AppStorage(Pref.showSeconds) private var showSeconds = true
+    @AppStorage(Pref.showMinuteMarks) private var showMinuteMarks = true
+    @AppStorage(Pref.showBorder) private var showBorder = true
+    @AppStorage(Pref.showDay) private var showDay = false
+    @AppStorage(Pref.showDate) private var showDate = false
+    @AppStorage(Pref.dateDayOnly) private var dateDayOnly = false
+    @AppStorage(Pref.showAMPM) private var showAMPM = false
+    @AppStorage(Pref.showTimeZone) private var showTimeZone = false
+    @AppStorage(Pref.hourMarks) private var hourMarks = "lines"
+    @AppStorage(Pref.textFont) private var textFont = "rounded"
+    @AppStorage(Pref.secondZone) private var secondZone = ""
+
+    @AppStorage(Pref.faceColor) private var faceColor = StoredColor.white
+    @AppStorage(Pref.faceOpacity) private var faceOpacity = 1.0
+    @AppStorage(Pref.useFaceImage) private var useFaceImage = false
+    @AppStorage(Pref.faceImagePath) private var faceImagePath = ""
+    @AppStorage(Pref.handColor) private var handColor = StoredColor.black
+    @AppStorage(Pref.handOpacity) private var handOpacity = 1.0
+    @AppStorage(Pref.secondColor) private var secondColor = StoredColor.black
+    @AppStorage(Pref.markColor) private var markColor = StoredColor.black
+    @AppStorage(Pref.textColor) private var textColor = StoredColor.black
+    @AppStorage(Pref.zoneColor) private var zoneColor = StoredColor.red
+
     @Environment(\.displayScale) private var displayScale
 
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "EEE"
-        return f
-    }()
-
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MMM d"
-        return f
-    }()
-
-    private static let dayOfMonthFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "d"
-        return f
-    }()
+    private static func makeFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.dateFormat = format
+        return formatter
+    }
+    private static let dayFormatter = makeFormatter("EEE")
+    private static let dateFormatter = makeFormatter("MMM d")
+    private static let dayOfMonthFormatter = makeFormatter("d")
 
     var body: some View {
         // Redraw once per second, aligned to whole-second boundaries
@@ -121,10 +169,94 @@ struct ClockFace: View {
         }
     }
 
-    private func point(_ c: CGPoint, _ angle: Double, _ length: CGFloat) -> CGPoint {
-        // angle 0 = 12 o'clock, increasing clockwise
-        CGPoint(x: c.x + CGFloat(sin(angle)) * length,
-                y: c.y - CGFloat(cos(angle)) * length)
+    private func draw(_ ctx: inout GraphicsContext, size: CGSize, date: Date) {
+        let side = min(size.width, size.height)
+        let border = 1 / max(displayScale, 1)   // exactly one device pixel
+        let dial = Dial(center: CGPoint(x: size.width / 2, y: size.height / 2),
+                        radius: side / 2 - border / 2 - 2,
+                        side: side)
+
+        drawFace(&ctx, dial, border: border)
+        if clockStyle == "digital" {
+            drawDigital(&ctx, dial, date: date)
+        } else {
+            drawAnalog(&ctx, dial, date: date)
+        }
+    }
+
+    // MARK: Time helpers
+
+    /// Angle on the hour dial (12 or 24 hours around) for a time of day.
+    private func hourAngle(hour: Int, minutes: Double) -> Double {
+        let dialHours = use24Hour ? 24 : 12
+        return (Double(hour % dialHours) + minutes / 60) / Double(dialHours) * fullCircle
+    }
+
+    /// Hour and minute in the second time zone, or nil if none is chosen.
+    private func zoneTime(at date: Date) -> (hour: Int, minute: Int)? {
+        guard !secondZone.isEmpty, let zone = TimeZone(identifier: secondZone) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let t = calendar.dateComponents([.hour, .minute], from: date)
+        return (t.hour ?? 0, t.minute ?? 0)
+    }
+
+    private func meridiem(forHour hour: Int) -> String { hour < 12 ? "AM" : "PM" }
+
+    /// "9:05", or "09:05" in 24-hour format, with ":30" seconds if given.
+    private static func digitalString(hour: Int, minute: Int, second: Int?, use24: Bool) -> String {
+        let h = use24 ? String(format: "%02d", hour)
+                      : String(hour % 12 == 0 ? 12 : hour % 12)
+        var result = h + String(format: ":%02d", minute)
+        if let second = second { result += String(format: ":%02d", second) }
+        return result
+    }
+
+    /// Day of week and/or date on one line, then the time zone abbreviation on another.
+    private func lowerLines(for date: Date) -> [String] {
+        var parts: [String] = []
+        if showDay { parts.append(Self.dayFormatter.string(from: date)) }
+        if showDate {
+            parts.append((dateDayOnly ? Self.dayOfMonthFormatter : Self.dateFormatter).string(from: date))
+        }
+        var lines = parts.isEmpty ? [] : [parts.joined(separator: " ").uppercased()]
+        if showTimeZone {
+            lines.append(TimeZone.current.abbreviation(for: date) ?? TimeZone.current.identifier)
+        }
+        return lines
+    }
+
+    // MARK: Drawing primitives
+
+    private func fillDot(_ ctx: inout GraphicsContext, at pt: CGPoint, radius: CGFloat, color: Color) {
+        ctx.fill(Path(ellipseIn: CGRect(x: pt.x - radius, y: pt.y - radius,
+                                        width: radius * 2, height: radius * 2)),
+                 with: .color(color))
+    }
+
+    private func strokeLine(_ ctx: inout GraphicsContext, from a: CGPoint, to b: CGPoint,
+                            width: CGFloat, color: Color) {
+        var p = Path()
+        p.move(to: a)
+        p.addLine(to: b)
+        ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
+    }
+
+    /// A hand that tapers from `width` at the center to `tipWidth` at `length`.
+    private func fillTaperedHand(_ ctx: inout GraphicsContext, _ dial: Dial, angle: Double,
+                                 length: CGFloat, width: CGFloat, tipWidth: CGFloat, color: Color) {
+        let c = dial.center
+        let tip = dial.point(angle, length)
+        let px = CGFloat(cos(angle))   // unit vector perpendicular to the hand
+        let py = CGFloat(sin(angle))
+
+        var p = Path()
+        p.move(to: CGPoint(x: c.x + px * width / 2, y: c.y + py * width / 2))
+        p.addLine(to: CGPoint(x: tip.x + px * tipWidth / 2, y: tip.y + py * tipWidth / 2))
+        p.addLine(to: CGPoint(x: tip.x - px * tipWidth / 2, y: tip.y - py * tipWidth / 2))
+        p.addLine(to: CGPoint(x: c.x - px * width / 2, y: c.y - py * width / 2))
+        p.closeSubpath()
+        ctx.fill(p, with: .color(color))
     }
 
     /// "rounded", "default", "serif" and "monospaced" are system designs;
@@ -143,146 +275,24 @@ struct ClockFace: View {
     }
 
     private func drawLabel(_ ctx: inout GraphicsContext, _ string: String, at pt: CGPoint,
-                           side: CGFloat, color: Color, size: CGFloat? = nil) {
+                           dial: Dial, color: Color, scale: CGFloat = 0.065) {
         let label = Text(string)
-            .font(labelFont(size: size ?? side * 0.065))
+            .font(labelFont(size: dial.side * scale))
             .foregroundColor(color)
         ctx.draw(label, at: pt, anchor: .center)
     }
 
-    /// Day of week and/or date on one line, then the time zone abbreviation on another.
-    private func lowerLines(for date: Date) -> [String] {
-        var lines: [String] = []
-        let dayDate = [showDay ? Self.dayFormatter.string(from: date).uppercased() : nil,
-                       showDate ? (dateDayOnly ? Self.dayOfMonthFormatter : Self.dateFormatter)
-                                    .string(from: date).uppercased() : nil]
-            .compactMap { $0 }
-            .joined(separator: " ")
-        if !dayDate.isEmpty { lines.append(dayDate) }
-        if showTimeZone {
-            lines.append(TimeZone.current.abbreviation(for: date) ?? TimeZone.current.identifier)
-        }
-        return lines
-    }
+    // MARK: Face
 
-    /// "9:05", "09:05" (24-hour) and optionally ":30" seconds.
-    private static func digitalString(hour: Int, minute: Int, second: Int?, use24: Bool) -> String {
-        let h = use24 ? String(format: "%02d", hour)
-                      : String(hour % 12 == 0 ? 12 : hour % 12)
-        var result = h + String(format: ":%02d", minute)
-        if let second = second { result += String(format: ":%02d", second) }
-        return result
-    }
-
-    /// One hour mark in the chosen style. `label` is nil for the odd hours of a
-    /// 24-hour dial in Numbers mode, which get a small dot instead.
-    private func drawHourMark(_ ctx: inout GraphicsContext, c: CGPoint, r: CGFloat, side: CGFloat,
-                              angle a: Double, label: String?, color: Color) {
-        switch hourMarks {
-        case "dots":
-            let dot = side * 0.014
-            let pt = point(c, a, r * 0.86)
-            ctx.fill(Path(ellipseIn: CGRect(x: pt.x - dot, y: pt.y - dot,
-                                            width: dot * 2, height: dot * 2)),
-                     with: .color(color))
-        case "numbers":
-            if let label = label {
-                let text = Text(label)
-                    .font(.system(size: side * 0.115, weight: .semibold, design: .rounded))
-                    .foregroundColor(color)
-                ctx.draw(text, at: point(c, a, r * 0.76), anchor: .center)
-            } else {
-                let dot = side * 0.008
-                let pt = point(c, a, r * 0.86)
-                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - dot, y: pt.y - dot,
-                                                width: dot * 2, height: dot * 2)),
-                         with: .color(color))
-            }
-        default: // "lines"
-            var p = Path()
-            p.move(to: point(c, a, r * 0.82))
-            p.addLine(to: point(c, a, r * 0.95))
-            ctx.stroke(p, with: .color(color),
-                       style: StrokeStyle(lineWidth: side * 0.018, lineCap: .round))
-        }
-    }
-
-    private func drawDigital(_ ctx: inout GraphicsContext, c: CGPoint, r: CGFloat, side: CGFloat, date: Date) {
-        let textCol = textColor.color
-        let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
-        let hour = comps.hour ?? 0
-
-        // The time itself, centered
-        let timeString = Self.digitalString(hour: hour, minute: comps.minute ?? 0,
-                                            second: showSeconds ? (comps.second ?? 0) : nil,
-                                            use24: use24Hour)
-        let timeSize = side * (showSeconds ? 0.14 : 0.21)
-        let timeText = Text(timeString)
-            .font(labelFont(size: timeSize, bold: digitalBold).monospacedDigit())
-            .foregroundColor(textCol)
-        ctx.draw(timeText, at: CGPoint(x: c.x, y: c.y - r * 0.05), anchor: .center)
-
-        // AM/PM above the time (12-hour only)
-        if showAMPM && !use24Hour {
-            drawLabel(&ctx, hour < 12 ? "AM" : "PM",
-                      at: CGPoint(x: c.x, y: c.y - r * 0.45), side: side, color: textCol)
-        }
-
-        // Second time zone as a smaller line of time in the dot's color
-        var zoneShown = false
-        if !secondZone.isEmpty, let zone = TimeZone(identifier: secondZone) {
-            var zoneCalendar = Calendar(identifier: .gregorian)
-            zoneCalendar.timeZone = zone
-            let zc = zoneCalendar.dateComponents([.hour, .minute], from: date)
-            let zoneString = Self.digitalString(hour: zc.hour ?? 0, minute: zc.minute ?? 0,
-                                                second: nil, use24: use24Hour)
-            drawLabel(&ctx, zoneString, at: CGPoint(x: c.x, y: c.y + r * 0.30),
-                      side: side, color: zoneColor.color, size: side * 0.08)
-            zoneShown = true
-        }
-
-        // Day, date and time zone below
-        for (index, line) in lowerLines(for: date).enumerated() {
-            let y = c.y + r * (zoneShown ? 0.52 : 0.38) + CGFloat(index) * side * 0.085
-            drawLabel(&ctx, line, at: CGPoint(x: c.x, y: y), side: side, color: textCol)
-        }
-    }
-
-    /// A hand that tapers from `width` at the center to `tipWidth` at `length`.
-    private func fillTaperedHand(_ ctx: inout GraphicsContext, center c: CGPoint, angle: Double,
-                                 length: CGFloat, width: CGFloat, tipWidth: CGFloat, color: Color) {
-        let dx = CGFloat(sin(angle))
-        let dy = -CGFloat(cos(angle))
-        let px = -dy          // perpendicular to the hand
-        let py = dx
-
-        let tip = CGPoint(x: c.x + dx * length, y: c.y + dy * length)
-        let baseLeft  = CGPoint(x: c.x + px * width / 2, y: c.y + py * width / 2)
-        let baseRight = CGPoint(x: c.x - px * width / 2, y: c.y - py * width / 2)
-        let tipLeft   = CGPoint(x: tip.x + px * tipWidth / 2, y: tip.y + py * tipWidth / 2)
-        let tipRight  = CGPoint(x: tip.x - px * tipWidth / 2, y: tip.y - py * tipWidth / 2)
-
-        var p = Path()
-        p.move(to: baseLeft)
-        p.addLine(to: tipLeft)
-        p.addLine(to: tipRight)
-        p.addLine(to: baseRight)
-        p.closeSubpath()
-        ctx.fill(p, with: .color(color))
-    }
-
-    private func draw(_ ctx: inout GraphicsContext, size: CGSize, date: Date) {
-        let side = min(size.width, size.height)
-        let c = CGPoint(x: size.width / 2, y: size.height / 2)
-        let border: CGFloat = 1 / max(displayScale, 1)   // exactly one device pixel
-        let r = side / 2 - border / 2 - 2
-
-        // Face: chosen color at the chosen opacity, with an optional fully opaque black border
+    /// The chosen image (scaled to fill the circle) or else the chosen color, plus the border.
+    private func drawFace(_ ctx: inout GraphicsContext, _ dial: Dial, border: CGFloat) {
+        let c = dial.center
+        let r = dial.radius
         let face = Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
-        // Face: the chosen image (scaled to fill the circle) or, if none, the chosen color
-        let faceImage = (useFaceImage && !faceImagePath.isEmpty)
-            ? FaceImageCache.image(for: faceImagePath) : nil
-        if let image = faceImage, image.size.width > 0, image.size.height > 0 {
+
+        if useFaceImage, !faceImagePath.isEmpty,
+           let image = FaceImageCache.image(for: faceImagePath),
+           image.size.width > 0, image.size.height > 0 {
             let scale = max(r * 2 / image.size.width, r * 2 / image.size.height)
             let w = image.size.width * scale
             let h = image.size.height * scale
@@ -295,110 +305,160 @@ struct ClockFace: View {
         } else {
             ctx.fill(face, with: .color(faceColor.color.opacity(faceOpacity)))
         }
+
         if showBorder {
             ctx.stroke(face, with: .color(.black), lineWidth: border)
         }
+    }
 
-        if clockStyle == "digital" {
-            drawDigital(&ctx, c: c, r: r, side: side, date: date)
-        } else {
-            drawAnalog(&ctx, c: c, r: r, side: side, date: date)
+    // MARK: Analog
+
+    private func drawAnalog(_ ctx: inout GraphicsContext, _ dial: Dial, date: Date) {
+        let hour = Calendar.current.component(.hour, from: date)
+        let textCol = textColor.color
+
+        drawMarks(&ctx, dial)
+
+        // Second time zone: a larger dot on the hour ring, moving like an hour hand
+        if let zone = zoneTime(at: date) {
+            let angle = hourAngle(hour: zone.hour, minutes: Double(zone.minute))
+            fillDot(&ctx, at: dial.point(angle, 0.88), radius: dial.side * 0.026, color: zoneColor.color)
+        }
+
+        // Text goes under the hands
+        if showAMPM && !use24Hour {
+            drawLabel(&ctx, meridiem(forHour: hour), at: dial.below(-0.30), dial: dial, color: textCol)
+        }
+        for (index, line) in lowerLines(for: date).enumerated() {
+            drawLabel(&ctx, line, at: dial.below(0.30, line: index), dial: dial, color: textCol)
+        }
+
+        drawHands(&ctx, dial, date: date)
+    }
+
+    /// Minute ticks, then hour marks: 12 of them, or 24 on a 24-hour dial.
+    private func drawMarks(_ ctx: inout GraphicsContext, _ dial: Dial) {
+        let color = markColor.color
+
+        if showMinuteMarks {
+            for minute in 0..<60 where minute % 5 != 0 {
+                let angle = Double(minute) / 60 * fullCircle
+                strokeLine(&ctx, from: dial.point(angle, 0.90), to: dial.point(angle, 0.95),
+                           width: dial.side * 0.006, color: color)
+            }
+        }
+
+        let count = use24Hour ? 24 : 12
+        for i in 0..<count {
+            // On a 24-hour dial the numbers go every two hours (24 at the top)
+            let label: Int? = (use24Hour && i % 2 != 0) ? nil : (i == 0 ? count : i)
+            drawHourMark(&ctx, dial, angle: Double(i) / Double(count) * fullCircle,
+                         label: label, color: color)
         }
     }
 
-    private func drawAnalog(_ ctx: inout GraphicsContext, c: CGPoint, r: CGFloat, side: CGFloat, date: Date) {
-        let markCol = markColor.color
-
-        // Minute ticks and hour marks (12 hour marks, or 24 on a 24-hour dial)
-        for i in 0..<60 {
-            let a = Double(i) / 60 * 2 * Double.pi
-            if i % 5 != 0 {
-                if showMinuteMarks {
-                    var p = Path()
-                    p.move(to: point(c, a, r * 0.90))
-                    p.addLine(to: point(c, a, r * 0.95))
-                    ctx.stroke(p, with: .color(markCol),
-                               style: StrokeStyle(lineWidth: side * 0.006, lineCap: .round))
-                }
-                continue
-            }
-
-            if use24Hour { continue }   // the 24-hour marks are drawn after this loop
-            let hour = i == 0 ? 12 : i / 5
-            drawHourMark(&ctx, c: c, r: r, side: side, angle: a, label: "\(hour)", color: markCol)
-        }
-
-        if use24Hour {
-            // 24-hour dial: midnight (24) at the top, a mark every hour, numbers every two hours
-            for i in 0..<24 {
-                let a = Double(i) / 24 * 2 * Double.pi
-                let label: String? = (i % 2 == 0) ? "\(i == 0 ? 24 : i)" : nil
-                drawHourMark(&ctx, c: c, r: r, side: side, angle: a, label: label, color: markCol)
+    /// 4 -> "IV", 12 -> "XII", 24 -> "XXIV"
+    private static func roman(_ number: Int) -> String {
+        var remaining = number
+        var result = ""
+        for (value, symbol) in [(10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+            while remaining >= value {
+                result += symbol
+                remaining -= value
             }
         }
+        return result
+    }
 
-        // Second time zone: a larger dot on the hour ring at that zone's hour
-        // (moves continuously, like an hour hand)
-        if !secondZone.isEmpty, let zone = TimeZone(identifier: secondZone) {
-            var zoneCalendar = Calendar(identifier: .gregorian)
-            zoneCalendar.timeZone = zone
-            let zc = zoneCalendar.dateComponents([.hour, .minute], from: date)
-            let zoneHour = Double(use24Hour ? (zc.hour ?? 0) : (zc.hour ?? 0) % 12) + Double(zc.minute ?? 0) / 60
-            let pt = point(c, zoneHour / (use24Hour ? 24 : 12) * 2 * Double.pi, r * 0.88)
-            let dot = side * 0.026
-            ctx.fill(Path(ellipseIn: CGRect(x: pt.x - dot, y: pt.y - dot,
-                                            width: dot * 2, height: dot * 2)),
-                     with: .color(zoneColor.color))
+    /// One hour mark in the chosen style. `label` is the hour number, or nil for the
+    /// odd hours of a 24-hour dial in Numbers or Roman mode, which get a small dot instead.
+    private func drawHourMark(_ ctx: inout GraphicsContext, _ dial: Dial, angle: Double,
+                              label: Int?, color: Color) {
+        let side = dial.side
+        switch hourMarks {
+        case "dots":
+            fillDot(&ctx, at: dial.point(angle, 0.86), radius: side * 0.014, color: color)
+        case "numbers", "roman":
+            if let label = label {
+                let isRoman = hourMarks == "roman"
+                let text = Text(isRoman ? Self.roman(label) : "\(label)")
+                    .font(.system(size: side * (isRoman ? 0.095 : 0.115), weight: .semibold, design: .rounded))
+                    .foregroundColor(color)
+                ctx.draw(text, at: dial.point(angle, 0.76), anchor: .center)
+            } else {
+                fillDot(&ctx, at: dial.point(angle, 0.86), radius: side * 0.008, color: color)
+            }
+        default: // "lines"
+            strokeLine(&ctx, from: dial.point(angle, 0.82), to: dial.point(angle, 0.95),
+                       width: side * 0.018, color: color)
         }
+    }
 
-        // Optional text: AM/PM above the center; day, date and time zone stacked below it.
-        // Drawn before the hands so the hands pass over it.
-        if showAMPM && !use24Hour {
-            let isAM = Calendar.current.component(.hour, from: date) < 12
-            drawLabel(&ctx, isAM ? "AM" : "PM",
-                      at: CGPoint(x: c.x, y: c.y - r * 0.30), side: side, color: textColor.color)
-        }
+    /// Hour and minute hands (shared color and opacity), second hand and center cap.
+    /// Whole seconds only, so the second hand ticks.
+    private func drawHands(_ ctx: inout GraphicsContext, _ dial: Dial, date: Date) {
+        let t = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        let seconds = Double(t.second ?? 0)
+        let minutes = Double(t.minute ?? 0) + seconds / 60
 
-        for (index, line) in lowerLines(for: date).enumerated() {
-            let y = c.y + r * 0.30 + CGFloat(index) * side * 0.085
-            drawLabel(&ctx, line, at: CGPoint(x: c.x, y: y), side: side, color: textColor.color)
-        }
-
-        // Time (whole seconds, so the second hand ticks)
-        let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
-        let s = Double(comps.second ?? 0)
-        let m = Double(comps.minute ?? 0) + s / 60
-        let h = Double(use24Hour ? (comps.hour ?? 0) : (comps.hour ?? 0) % 12) + m / 60
-
-        // Hands taper down to the second hand's width at their tips
-        let secondWidth = side * 0.007
-
-        // Tapered hour and minute hands (one shared color and opacity)
+        // The hour and minute hands taper down to the second hand's width
+        let secondWidth = dial.side * 0.007
         let handCol = handColor.color.opacity(handOpacity)
-        fillTaperedHand(&ctx, center: c, angle: h / (use24Hour ? 24 : 12) * 2 * Double.pi,
-                        length: r * 0.50, width: side * 0.030, tipWidth: secondWidth, color: handCol)
-        fillTaperedHand(&ctx, center: c, angle: m / 60 * 2 * Double.pi,
-                        length: r * 0.78, width: side * 0.025, tipWidth: secondWidth, color: handCol)
+        fillTaperedHand(&ctx, dial, angle: hourAngle(hour: t.hour ?? 0, minutes: minutes),
+                        length: 0.50, width: dial.side * 0.030, tipWidth: secondWidth, color: handCol)
+        fillTaperedHand(&ctx, dial, angle: minutes / 60 * fullCircle,
+                        length: 0.78, width: dial.side * 0.025, tipWidth: secondWidth, color: handCol)
 
-        // Second hand with a short tail
         let secondCol = secondColor.color
         if showSeconds {
-            let a = s / 60 * 2 * Double.pi
-            var p = Path()
-            p.move(to: point(c, a + Double.pi, r * 0.15))
-            p.addLine(to: point(c, a, r * 0.88))
-            ctx.stroke(p, with: .color(secondCol),
-                       style: StrokeStyle(lineWidth: secondWidth, lineCap: .round))
+            let angle = seconds / 60 * fullCircle
+            strokeLine(&ctx, from: dial.point(angle + Double.pi, 0.15), to: dial.point(angle, 0.88),
+                       width: secondWidth, color: secondCol)
         }
 
-        // Center cap (matches the second hand)
-        let cap = Path(ellipseIn: CGRect(x: c.x - side * 0.02, y: c.y - side * 0.02,
-                                         width: side * 0.04, height: side * 0.04))
-        ctx.fill(cap, with: .color(secondCol))
+        // The center cap matches the second hand
+        fillDot(&ctx, at: dial.center, radius: dial.side * 0.02, color: secondCol)
+    }
+
+    // MARK: Digital
+
+    private func drawDigital(_ ctx: inout GraphicsContext, _ dial: Dial, date: Date) {
+        let textCol = textColor.color
+        let t = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        let hour = t.hour ?? 0
+
+        // The time itself, centered
+        let timeString = Self.digitalString(hour: hour, minute: t.minute ?? 0,
+                                            second: showSeconds ? (t.second ?? 0) : nil,
+                                            use24: use24Hour)
+        let timeText = Text(timeString)
+            .font(labelFont(size: dial.side * (showSeconds ? 0.14 : 0.21), bold: digitalBold).monospacedDigit())
+            .foregroundColor(textCol)
+        ctx.draw(timeText, at: dial.below(-0.05), anchor: .center)
+
+        // AM/PM above the time (12-hour only)
+        if showAMPM && !use24Hour {
+            drawLabel(&ctx, meridiem(forHour: hour), at: dial.below(-0.45), dial: dial, color: textCol)
+        }
+
+        // Second time zone as a smaller line of time in the dot's color
+        var firstLine: CGFloat = 0.38
+        if let zone = zoneTime(at: date) {
+            let zoneString = Self.digitalString(hour: zone.hour, minute: zone.minute,
+                                                second: nil, use24: use24Hour)
+            drawLabel(&ctx, zoneString, at: dial.below(0.30), dial: dial,
+                      color: zoneColor.color, scale: 0.08)
+            firstLine = 0.52
+        }
+
+        // Day, date and time zone below
+        for (index, line) in lowerLines(for: date).enumerated() {
+            drawLabel(&ctx, line, at: dial.below(firstLine, line: index), dial: dial, color: textCol)
+        }
     }
 }
 
-// MARK: - Color settings (color pickers + opacity sliders)
+// MARK: - Color settings window
 
 struct ColorRow: View {
     let title: String
@@ -438,16 +498,16 @@ struct OpacityRow: View {
 }
 
 struct ColorSettingsView: View {
-    @AppStorage("faceColor") private var faceColor = StoredColor.white
-    @AppStorage("faceOpacity") private var faceOpacity = 1.0
-    @AppStorage("useFaceImage") private var useFaceImage = false
-    @AppStorage("faceImagePath") private var faceImagePath = ""
-    @AppStorage("handColor") private var handColor = StoredColor.black
-    @AppStorage("handOpacity") private var handOpacity = 1.0
-    @AppStorage("secondColor") private var secondColor = StoredColor.black
-    @AppStorage("markColor") private var markColor = StoredColor.black
-    @AppStorage("textColor") private var textColor = StoredColor.black
-    @AppStorage("zoneColor") private var zoneColor = StoredColor.red
+    @AppStorage(Pref.faceColor) private var faceColor = StoredColor.white
+    @AppStorage(Pref.faceOpacity) private var faceOpacity = 1.0
+    @AppStorage(Pref.useFaceImage) private var useFaceImage = false
+    @AppStorage(Pref.faceImagePath) private var faceImagePath = ""
+    @AppStorage(Pref.handColor) private var handColor = StoredColor.black
+    @AppStorage(Pref.handOpacity) private var handOpacity = 1.0
+    @AppStorage(Pref.secondColor) private var secondColor = StoredColor.black
+    @AppStorage(Pref.markColor) private var markColor = StoredColor.black
+    @AppStorage(Pref.textColor) private var textColor = StoredColor.black
+    @AppStorage(Pref.zoneColor) private var zoneColor = StoredColor.red
 
     private func chooseFaceImage() {
         let panel = NSOpenPanel()
@@ -459,6 +519,19 @@ struct ColorSettingsView: View {
             faceImagePath = url.path
             useFaceImage = true
         }
+    }
+
+    private func resetAll() {
+        faceColor = .white
+        faceOpacity = 1
+        useFaceImage = false
+        faceImagePath = ""
+        handColor = .black
+        handOpacity = 1
+        secondColor = .black
+        markColor = .black
+        textColor = .black
+        zoneColor = .red
     }
 
     var body: some View {
@@ -507,18 +580,7 @@ struct ColorSettingsView: View {
 
             HStack {
                 Spacer()
-                Button("Reset All") {
-                    faceColor = .white
-                    faceOpacity = 1
-                    useFaceImage = false
-                    faceImagePath = ""
-                    handColor = .black
-                    handOpacity = 1
-                    secondColor = .black
-                    markColor = .black
-                    textColor = .black
-                    zoneColor = .red
-                }
+                Button("Reset All") { resetAll() }
             }
         }
         .padding(16)
@@ -526,10 +588,11 @@ struct ColorSettingsView: View {
     }
 }
 
-// MARK: - Floating window
+// MARK: - Window
 
-/// Hosting view that shows the app menu on right-click (or control-click).
-/// NSHostingView doesn't show a plain `menu` on its own, so this does it explicitly.
+/// Hosting view that drags the window on left-click and shows the app menu on
+/// right-click or control-click. It does both itself because NSHostingView consumes
+/// mouse events, so the usual window-background dragging and `menu` property don't work.
 final class ClockHostingView: NSHostingView<ClockFace> {
     var contextMenu: NSMenu?
 
@@ -545,8 +608,6 @@ final class ClockHostingView: NSHostingView<ClockFace> {
         if event.modifierFlags.contains(.control), let contextMenu = contextMenu {
             NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
         } else {
-            // Drag the whole window explicitly. Relying on isMovableByWindowBackground
-            // doesn't work here because the hosting view consumes the click itself.
             window?.performDrag(with: event)
         }
     }
@@ -557,74 +618,40 @@ final class ClockPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+// MARK: - App
+
+/// The value a menu item stands for in a group where only one item is checked.
+private struct Choice {
+    let key: String     // the UserDefaults key it sets
+    let value: String
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    var panel: ClockPanel!
-    var clockView: ClockHostingView!
-    var statusItem: NSStatusItem!
-    var clickThroughItem: NSMenuItem!
-    var showMenu: NSMenu!
-    var fontMenu: NSMenu!
-    var zoneMenu: NSMenu!
-    var styleMenu: NSMenu!
-    var layerMenu: NSMenu!
-    var spacesItem: NSMenuItem!
-    var hideIconItem: NSMenuItem!
-    var loginItem: NSMenuItem!
-    var marksMenu: NSMenu!
-    var sizeMenu: NSMenu!
-    var settingsWindow: NSWindow?
-
-    let markStyles = ["lines", "dots", "numbers"]
-
-    /// Items in the "Show" submenu: (title, UserDefaults key)
-    let showToggles: [(title: String, key: String)] = [
-        ("Seconds (Second Hand)", "showSeconds"),
-        ("Minute Marks", "showMinuteMarks"),
-        ("Border", "showBorder"),
-        ("Day of Week", "showDay"),
-        ("Date", "showDate"),
-        ("Date: Day of Month Only", "dateDayOnly"),
-        ("AM/PM", "showAMPM"),
-        ("Time Zone", "showTimeZone"),
-    ]
+    private var panel: ClockPanel!
+    private var clockView: ClockHostingView!
+    private var statusItem: NSStatusItem!
+    private var sizeMenu: NSMenu!
+    private var clickThroughItem: NSMenuItem!
+    private var loginItem: NSMenuItem!
+    private var settingsWindow: NSWindow?
+    private var choiceMenus: [String: NSMenu] = [:]   // preference key -> its radio-style menu
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)   // no Dock icon
 
         let defaults = UserDefaults.standard
-        defaults.register(defaults: ["clockSize": 180,
-                                     "showSeconds": true,
-                                     "faceOpacity": 1.0,
-                                     "handOpacity": 1.0,
-                                     "hourMarks": "lines",
-                                     "textFont": "rounded",
-                                     "secondZone": "",
-                                     "clockStyle": "analog",
-                                     "use24Hour": false,
-                                     "digitalBold": false,
-                                     "windowLayer": "floating",
-                                     "allSpaces": true,
-                                     "hideMenuBarIcon": false,
-                                     "showMinuteMarks": true,
-                                     "showBorder": true,
-                                     "showDay": false,
-                                     "showDate": false,
-                                     "dateDayOnly": false,
-                                     "showAMPM": false,
-                                     "showTimeZone": false])
-
-        // One-time carry-over of the face color saved by the previous version
-        if defaults.object(forKey: "faceColor") == nil, defaults.object(forKey: "faceRed") != nil {
-            let old = StoredColor(red: defaults.double(forKey: "faceRed"),
-                                  green: defaults.double(forKey: "faceGreen"),
-                                  blue: defaults.double(forKey: "faceBlue"))
-            defaults.set(old.rawValue, forKey: "faceColor")
-        }
-
-        // The text used to follow the marks color; keep that look until a text color is chosen
-        if defaults.object(forKey: "textColor") == nil, let marks = defaults.string(forKey: "markColor") {
-            defaults.set(marks, forKey: "textColor")
-        }
+        defaults.register(defaults: [
+            Pref.clockSize: 180,
+            Pref.clockStyle: "analog",
+            Pref.windowLayer: "floating",
+            Pref.allSpaces: true,
+            Pref.showSeconds: true,
+            Pref.showMinuteMarks: true,
+            Pref.showBorder: true,
+            Pref.hourMarks: "lines",
+            Pref.textFont: "rounded",
+            Pref.secondZone: "",
+        ])
 
         panel = ClockPanel(contentRect: NSRect(x: 0, y: 0, width: 180, height: 180),
                            styleMask: [.borderless, .nonactivatingPanel],
@@ -633,124 +660,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        applyLayer(defaults.string(forKey: "windowLayer") ?? "floating")
-        applySpaces(defaults.bool(forKey: "allSpaces"))
-        panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
+        applyLayer(defaults.string(forKey: Pref.windowLayer) ?? "floating")
+        applySpaces(defaults.bool(forKey: Pref.allSpaces))
+
         clockView = ClockHostingView(rootView: ClockFace())
         panel.contentView = clockView
 
-        // Restore position, then apply the saved size around the same center
+        // Restore the position, then apply the saved size around the same center
         if !panel.setFrameUsingName("FloatingClock") { panel.center() }
-        resizePanel(to: CGFloat(UserDefaults.standard.integer(forKey: "clockSize")))
+        resizePanel(to: CGFloat(defaults.integer(forKey: Pref.clockSize)))
         panel.setFrameAutosaveName("FloatingClock")
         panel.orderFrontRegardless()
 
         buildMenu()
     }
 
-    // MARK: Menu bar
+    // MARK: Menu construction
+
+    private func makeItem(_ title: String, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @discardableResult
+    private func addSubmenu(_ title: String, to menu: NSMenu) -> NSMenu {
+        let submenu = NSMenu(title: title)
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        menu.addItem(item)
+        return submenu
+    }
+
+    /// A checkable on/off item backed by a Bool preference.
+    private func addToggle(_ title: String, key: String, to menu: NSMenu) {
+        let item = makeItem(title, #selector(toggle(_:)))
+        item.representedObject = key
+        item.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
+        menu.addItem(item)
+    }
+
+    /// One item of a group where exactly one value of a String preference is checked.
+    private func addChoice(_ title: String, key: String, value: String, to menu: NSMenu) {
+        let item = makeItem(title, #selector(choose(_:)))
+        item.representedObject = Choice(key: key, value: value)
+        menu.addItem(item)
+    }
+
+    private func addChoiceSubmenu(_ title: String, key: String, choices: [(title: String, value: String)],
+                                  to menu: NSMenu) -> NSMenu {
+        let submenu = addSubmenu(title, to: menu)
+        for choice in choices {
+            addChoice(choice.title, key: key, value: choice.value, to: submenu)
+        }
+        choiceMenus[key] = submenu
+        return submenu
+    }
 
     private func buildMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "clock", accessibilityDescription: "Floating Clock")
-
+        let defaults = UserDefaults.standard
         let menu = NSMenu()
 
         // Size
-        sizeMenu = NSMenu()
-        let currentSize = UserDefaults.standard.integer(forKey: "clockSize")
+        sizeMenu = addSubmenu("Size", to: menu)
         for (title, side) in [("Small", 120), ("Medium", 180), ("Large", 280), ("Huge", 400)] {
-            let item = NSMenuItem(title: title, action: #selector(setSize(_:)), keyEquivalent: "")
-            item.target = self
+            let item = makeItem(title, #selector(setSize(_:)))
             item.tag = side
-            item.state = (side == currentSize) ? .on : .off
+            item.state = (side == defaults.integer(forKey: Pref.clockSize)) ? .on : .off
             sizeMenu.addItem(item)
         }
-        let sizeParent = NSMenuItem(title: "Size", action: nil, keyEquivalent: "")
-        sizeParent.submenu = sizeMenu
-        menu.addItem(sizeParent)
 
-        // Colors and opacity (opens a small settings window)
-        let colorsItem = NSMenuItem(title: "Colors…", action: #selector(showColorSettings), keyEquivalent: "")
-        colorsItem.target = self
-        menu.addItem(colorsItem)
+        menu.addItem(makeItem("Colors…", #selector(showColorSettings)))
 
-        // Clock style: analog or digital
-        styleMenu = NSMenu()
-        for (title, key) in [("Analog", "analog"), ("Digital", "digital")] {
-            let item = NSMenuItem(title: title, action: #selector(setClockStyle(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = key
-            styleMenu.addItem(item)
-        }
-        refreshChecks(in: styleMenu, selected: UserDefaults.standard.string(forKey: "clockStyle") ?? "analog")
-        let styleParent = NSMenuItem(title: "Clock Style", action: nil, keyEquivalent: "")
-        styleParent.submenu = styleMenu
-        menu.addItem(styleParent)
+        _ = addChoiceSubmenu("Clock Style", key: Pref.clockStyle,
+                             choices: [("Analog", "analog"), ("Digital", "digital")], to: menu)
 
-        // Time format options
-        let timeMenu = NSMenu()
-        for (title, key) in [("24-Hour Format", "use24Hour"), ("Bold Digital Time", "digitalBold")] {
-            let item = NSMenuItem(title: title, action: #selector(toggleSetting(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = key
-            item.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
-            timeMenu.addItem(item)
-        }
-        let timeParent = NSMenuItem(title: "Time Format", action: nil, keyEquivalent: "")
-        timeParent.submenu = timeMenu
-        menu.addItem(timeParent)
+        let timeMenu = addSubmenu("Time Format", to: menu)
+        addToggle("24-Hour Format", key: Pref.use24Hour, to: timeMenu)
+        addToggle("Bold Digital Time", key: Pref.digitalBold, to: timeMenu)
 
-        // Hour marks
-        marksMenu = NSMenu()
-        let currentMarks = UserDefaults.standard.string(forKey: "hourMarks") ?? "lines"
-        for (index, title) in ["Lines", "Dots", "Numbers"].enumerated() {
-            let item = NSMenuItem(title: title, action: #selector(setHourMarks(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = index
-            item.state = (markStyles[index] == currentMarks) ? .on : .off
-            marksMenu.addItem(item)
-        }
-        let marksParent = NSMenuItem(title: "Hour Marks", action: nil, keyEquivalent: "")
-        marksParent.submenu = marksMenu
-        menu.addItem(marksParent)
+        _ = addChoiceSubmenu("Hour Marks", key: Pref.hourMarks,
+                             choices: [("Lines", "lines"), ("Dots", "dots"),
+                                       ("Numbers", "numbers"), ("Roman Numerals", "roman")],
+                             to: menu)
 
-        // Text font: a few system styles, then every installed family under "All Fonts"
-        fontMenu = NSMenu()
-        for (title, key) in [("Rounded", "rounded"), ("System", "default"),
-                             ("Serif", "serif"), ("Monospaced", "monospaced")] {
-            let item = NSMenuItem(title: title, action: #selector(setTextFont(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = key
-            fontMenu.addItem(item)
-        }
+        // Text font: a few system styles, then every installed family
+        let fontMenu = addChoiceSubmenu("Text Font", key: Pref.textFont,
+                                        choices: [("Rounded", "rounded"), ("System", "default"),
+                                                  ("Serif", "serif"), ("Monospaced", "monospaced")],
+                                        to: menu)
         fontMenu.addItem(.separator())
-        let allFontsMenu = NSMenu()
+        let allFonts = addSubmenu("All Fonts", to: fontMenu)
         for family in NSFontManager.shared.availableFontFamilies.sorted() {
-            let item = NSMenuItem(title: family, action: #selector(setTextFont(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = family
-            allFontsMenu.addItem(item)
+            addChoice(family, key: Pref.textFont, value: family, to: allFonts)
         }
-        let allFontsParent = NSMenuItem(title: "All Fonts", action: nil, keyEquivalent: "")
-        allFontsParent.submenu = allFontsMenu
-        fontMenu.addItem(allFontsParent)
-        refreshChecks(in: fontMenu, selected: UserDefaults.standard.string(forKey: "textFont") ?? "rounded")
-
-        let fontParent = NSMenuItem(title: "Text Font", action: nil, keyEquivalent: "")
-        fontParent.submenu = fontMenu
-        menu.addItem(fontParent)
 
         // Second time zone: off, a few common cities, then every zone grouped by region
-        zoneMenu = NSMenu()
-        func addZoneItem(_ title: String, id: String, to target: NSMenu) {
-            let item = NSMenuItem(title: title, action: #selector(setSecondZone(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = id
-            target.addItem(item)
-        }
-        addZoneItem("None", id: "", to: zoneMenu)
+        let zoneMenu = addChoiceSubmenu("Second Time Zone", key: Pref.secondZone,
+                                        choices: [("None", "")], to: menu)
         zoneMenu.addItem(.separator())
         for (title, id) in [("UTC", "UTC"), ("New York", "America/New_York"),
                             ("Chicago", "America/Chicago"), ("Denver", "America/Denver"),
@@ -759,175 +767,143 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             ("Dubai", "Asia/Dubai"), ("Kolkata", "Asia/Kolkata"),
                             ("Singapore", "Asia/Singapore"), ("Tokyo", "Asia/Tokyo"),
                             ("Sydney", "Australia/Sydney"), ("Auckland", "Pacific/Auckland")] {
-            addZoneItem(title, id: id, to: zoneMenu)
+            addChoice(title, key: Pref.secondZone, value: id, to: zoneMenu)
         }
         zoneMenu.addItem(.separator())
-        let allZonesMenu = NSMenu()
+        let allZones = addSubmenu("All Time Zones", to: zoneMenu)
         var regionMenus: [String: NSMenu] = [:]
         for id in TimeZone.knownTimeZoneIdentifiers.sorted() {
             guard let slash = id.firstIndex(of: "/") else { continue }
             let region = String(id[..<slash])
             let place = String(id[id.index(after: slash)...]).replacingOccurrences(of: "_", with: " ")
-            let regionMenu: NSMenu
-            if let existing = regionMenus[region] {
-                regionMenu = existing
-            } else {
-                regionMenu = NSMenu()
-                regionMenus[region] = regionMenu
-                let parent = NSMenuItem(title: region, action: nil, keyEquivalent: "")
-                parent.submenu = regionMenu
-                allZonesMenu.addItem(parent)
-            }
-            addZoneItem(place, id: id, to: regionMenu)
+            let regionMenu = regionMenus[region] ?? addSubmenu(region, to: allZones)
+            regionMenus[region] = regionMenu
+            addChoice(place, key: Pref.secondZone, value: id, to: regionMenu)
         }
-        let allZonesParent = NSMenuItem(title: "All Time Zones", action: nil, keyEquivalent: "")
-        allZonesParent.submenu = allZonesMenu
-        zoneMenu.addItem(allZonesParent)
-        refreshChecks(in: zoneMenu, selected: UserDefaults.standard.string(forKey: "secondZone") ?? "")
 
-        let zoneParent = NSMenuItem(title: "Second Time Zone", action: nil, keyEquivalent: "")
-        zoneParent.submenu = zoneMenu
-        menu.addItem(zoneParent)
+        _ = addChoiceSubmenu("Window Layer", key: Pref.windowLayer,
+                             choices: [("Floating (above other windows)", "floating"),
+                                       ("Normal", "normal"),
+                                       ("Desktop (behind all windows)", "desktop")],
+                             to: menu)
+        addToggle("Show on All Spaces", key: Pref.allSpaces, to: menu)
 
-        // Window layer: floating (above windows), normal, or desktop (behind all windows)
-        layerMenu = NSMenu()
-        for (title, key) in [("Floating (above other windows)", "floating"),
-                             ("Normal", "normal"),
-                             ("Desktop (behind all windows)", "desktop")] {
-            let item = NSMenuItem(title: title, action: #selector(setWindowLayer(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = key
-            layerMenu.addItem(item)
+        let showMenu = addSubmenu("Show", to: menu)
+        for (title, key) in [("Seconds (Second Hand)", Pref.showSeconds),
+                             ("Minute Marks", Pref.showMinuteMarks),
+                             ("Border", Pref.showBorder),
+                             ("Day of Week", Pref.showDay),
+                             ("Date", Pref.showDate),
+                             ("Date: Day of Month Only", Pref.dateDayOnly),
+                             ("AM/PM", Pref.showAMPM),
+                             ("Time Zone", Pref.showTimeZone)] {
+            addToggle(title, key: key, to: showMenu)
         }
-        refreshChecks(in: layerMenu, selected: UserDefaults.standard.string(forKey: "windowLayer") ?? "floating")
-        let layerParent = NSMenuItem(title: "Window Layer", action: nil, keyEquivalent: "")
-        layerParent.submenu = layerMenu
-        menu.addItem(layerParent)
 
-        spacesItem = NSMenuItem(title: "Show on All Spaces", action: #selector(toggleAllSpaces), keyEquivalent: "")
-        spacesItem.target = self
-        spacesItem.state = UserDefaults.standard.bool(forKey: "allSpaces") ? .on : .off
-        menu.addItem(spacesItem)
-
-        // Show: checkable on/off options for each element
-        showMenu = NSMenu()
-        for toggle in showToggles {
-            let item = NSMenuItem(title: toggle.title, action: #selector(toggleSetting(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = toggle.key
-            item.state = UserDefaults.standard.bool(forKey: toggle.key) ? .on : .off
-            showMenu.addItem(item)
-        }
-        let showParent = NSMenuItem(title: "Show", action: nil, keyEquivalent: "")
-        showParent.submenu = showMenu
-        menu.addItem(showParent)
-
-        clickThroughItem = NSMenuItem(title: "Click-Through", action: #selector(toggleClickThrough), keyEquivalent: "")
-        clickThroughItem.target = self
+        clickThroughItem = makeItem("Click-Through", #selector(toggleClickThrough))
         menu.addItem(clickThroughItem)
+        addToggle("Hide Menu Bar Icon", key: Pref.hideMenuBarIcon, to: menu)
 
-        hideIconItem = NSMenuItem(title: "Hide Menu Bar Icon", action: #selector(toggleHideIcon), keyEquivalent: "")
-        hideIconItem.target = self
-        hideIconItem.state = UserDefaults.standard.bool(forKey: "hideMenuBarIcon") ? .on : .off
-        menu.addItem(hideIconItem)
-
-        // Launch at login: needs macOS 13+ and running from an .app bundle
-        loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        loginItem.target = self
+        loginItem = makeItem("Launch at Login", #selector(toggleLaunchAtLogin))
         menu.addItem(loginItem)
         menu.autoenablesItems = false   // so the login item can be disabled when unavailable
-        menu.delegate = self            // refresh its state each time the menu opens
+        menu.delegate = self            // refreshes the login item each time the menu opens
         refreshLoginItem()
 
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
-        statusItem.menu = menu
-        statusItem.isVisible = !UserDefaults.standard.bool(forKey: "hideMenuBarIcon")
+        for key in choiceMenus.keys { refreshChecks(for: key) }
 
-        // The same menu is available by right-clicking the clock, so it stays
-        // reachable when the menu bar icon is hidden.
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "clock", accessibilityDescription: "Floating Clock")
+        statusItem.menu = menu
+        statusItem.isVisible = !defaults.bool(forKey: Pref.hideMenuBarIcon)
+
+        // The same menu opens on right-click, so it stays reachable with the icon hidden
         clockView.contextMenu = menu
     }
 
-    /// Resize the clock to a square of `side` points, keeping its center in place.
-    private func resizePanel(to side: CGFloat, animate: Bool = false) {
-        var f = panel.frame
-        let center = NSPoint(x: f.midX, y: f.midY)
-        f.size = NSSize(width: side, height: side)
-        f.origin = NSPoint(x: center.x - side / 2, y: center.y - side / 2)
-        panel.setFrame(f, display: true, animate: animate)
+    // MARK: Menu actions
+
+    /// Checkmark the item of a choice group that matches the stored value.
+    private func refreshChecks(for key: String) {
+        guard let root = choiceMenus[key] else { return }
+        updateChecks(in: root, selected: UserDefaults.standard.string(forKey: key))
+    }
+
+    private func updateChecks(in menu: NSMenu, selected: String?) {
+        for item in menu.items {
+            if let choice = item.representedObject as? Choice {
+                item.state = (choice.value == selected) ? .on : .off
+            }
+            if let submenu = item.submenu {
+                updateChecks(in: submenu, selected: selected)
+            }
+        }
+    }
+
+    @objc private func choose(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? Choice else { return }
+        UserDefaults.standard.set(choice.value, forKey: choice.key)
+        refreshChecks(for: choice.key)
+        if choice.key == Pref.windowLayer { applyLayer(choice.value) }
+    }
+
+    @objc private func toggle(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        let value = !UserDefaults.standard.bool(forKey: key)
+        UserDefaults.standard.set(value, forKey: key)
+        sender.state = value ? .on : .off
+
+        switch key {
+        case Pref.allSpaces:
+            applySpaces(value)
+        case Pref.hideMenuBarIcon:
+            if value { setClickThrough(false) }   // otherwise nothing could open the menu
+            statusItem.isVisible = !value
+        default:
+            break   // the clock view reads every other toggle itself
+        }
     }
 
     @objc private func setSize(_ sender: NSMenuItem) {
         resizePanel(to: CGFloat(sender.tag), animate: true)
-        UserDefaults.standard.set(sender.tag, forKey: "clockSize")
+        UserDefaults.standard.set(sender.tag, forKey: Pref.clockSize)
         for item in sizeMenu.items {
             item.state = (item.tag == sender.tag) ? .on : .off
         }
     }
 
+    @objc private func toggleClickThrough() {
+        if !panel.ignoresMouseEvents && UserDefaults.standard.bool(forKey: Pref.hideMenuBarIcon) {
+            NSSound.beep()   // with the icon hidden, click-through would lock the menu away
+            return
+        }
+        setClickThrough(!panel.ignoresMouseEvents)
+    }
+
+    private func setClickThrough(_ on: Bool) {
+        panel.ignoresMouseEvents = on
+        clickThroughItem.state = on ? .on : .off
+    }
+
     @objc private func showColorSettings() {
         if settingsWindow == nil {
             let hosting = NSHostingView(rootView: ColorSettingsView())
-            let w = NSWindow(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
-                             styleMask: [.titled, .closable],
-                             backing: .buffered,
-                             defer: false)
-            w.title = "Clock Colors"
-            w.contentView = hosting
-            w.isReleasedWhenClosed = false
-            w.level = .floating     // stay above the floating clock
-            w.center()
-            settingsWindow = w
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
+                                  styleMask: [.titled, .closable],
+                                  backing: .buffered,
+                                  defer: false)
+            window.title = "Clock Colors"
+            window.contentView = hosting
+            window.isReleasedWhenClosed = false
+            window.level = .floating     // stay above the floating clock
+            window.center()
+            settingsWindow = window
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
-    }
-
-    @objc private func setHourMarks(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(markStyles[sender.tag], forKey: "hourMarks")
-        for item in marksMenu.items {
-            item.state = (item.tag == sender.tag) ? .on : .off
-        }
-    }
-
-    /// Put a checkmark on the item whose represented string equals `selected`,
-    /// searching submenus too.
-    private func refreshChecks(in menu: NSMenu, selected: String) {
-        for item in menu.items {
-            if let key = item.representedObject as? String {
-                item.state = (key == selected) ? .on : .off
-            }
-            if let sub = item.submenu {
-                refreshChecks(in: sub, selected: selected)
-            }
-        }
-    }
-
-    @objc private func setTextFont(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        UserDefaults.standard.set(key, forKey: "textFont")
-        refreshChecks(in: fontMenu, selected: key)
-    }
-
-    @objc private func setClockStyle(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        UserDefaults.standard.set(key, forKey: "clockStyle")
-        refreshChecks(in: styleMenu, selected: key)
-    }
-
-    @objc private func setSecondZone(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        UserDefaults.standard.set(id, forKey: "secondZone")
-        refreshChecks(in: zoneMenu, selected: id)
-    }
-
-    @objc private func toggleSetting(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        let new = !UserDefaults.standard.bool(forKey: key)
-        UserDefaults.standard.set(new, forKey: key)
-        sender.state = new ? .on : .off
     }
 
     // MARK: Launch at login
@@ -937,25 +913,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshLoginItem() {
-        guard #available(macOS 13.0, *) else {
-            loginItem.title = "Launch at Login (needs macOS 13+)"
-            loginItem.state = .off
-            loginItem.isEnabled = false
-            return
-        }
-        guard Bundle.main.bundlePath.hasSuffix(".app") else {
+        if #available(macOS 13.0, *) {
+            if Bundle.main.bundlePath.hasSuffix(".app") {
+                loginItem.title = "Launch at Login"
+                loginItem.isEnabled = true
+                switch SMAppService.mainApp.status {
+                case .enabled:          loginItem.state = .on
+                case .requiresApproval: loginItem.state = .mixed
+                default:                loginItem.state = .off
+                }
+                return
+            }
             loginItem.title = "Launch at Login (needs the .app bundle)"
-            loginItem.state = .off
-            loginItem.isEnabled = false
-            return
+        } else {
+            loginItem.title = "Launch at Login (needs macOS 13+)"
         }
-        loginItem.title = "Launch at Login"
-        loginItem.isEnabled = true
-        switch SMAppService.mainApp.status {
-        case .enabled:           loginItem.state = .on
-        case .requiresApproval:  loginItem.state = .mixed
-        default:                 loginItem.state = .off
-        }
+        loginItem.isEnabled = false
+        loginItem.state = .off
     }
 
     @objc private func toggleLaunchAtLogin() {
@@ -981,8 +955,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshLoginItem()
     }
 
-    private func applyLayer(_ key: String) {
-        switch key {
+    // MARK: Window settings
+
+    /// Resize the clock to a square of `side` points, keeping its center in place.
+    private func resizePanel(to side: CGFloat, animate: Bool = false) {
+        var frame = panel.frame
+        let center = NSPoint(x: frame.midX, y: frame.midY)
+        frame.size = NSSize(width: side, height: side)
+        frame.origin = NSPoint(x: center.x - side / 2, y: center.y - side / 2)
+        panel.setFrame(frame, display: true, animate: animate)
+    }
+
+    private func applyLayer(_ layer: String) {
+        switch layer {
         case "normal":
             panel.level = .normal
         case "desktop":
@@ -997,41 +982,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.collectionBehavior = allSpaces
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             : [.fullScreenAuxiliary]
-    }
-
-    @objc private func setWindowLayer(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        UserDefaults.standard.set(key, forKey: "windowLayer")
-        applyLayer(key)
-        refreshChecks(in: layerMenu, selected: key)
-    }
-
-    @objc private func toggleAllSpaces() {
-        let new = !UserDefaults.standard.bool(forKey: "allSpaces")
-        UserDefaults.standard.set(new, forKey: "allSpaces")
-        spacesItem.state = new ? .on : .off
-        applySpaces(new)
-    }
-
-    @objc private func toggleHideIcon() {
-        let hide = !UserDefaults.standard.bool(forKey: "hideMenuBarIcon")
-        if hide && panel.ignoresMouseEvents {
-            // Click-through would leave no way to reach the menu
-            panel.ignoresMouseEvents = false
-            clickThroughItem.state = .off
-        }
-        UserDefaults.standard.set(hide, forKey: "hideMenuBarIcon")
-        hideIconItem.state = hide ? .on : .off
-        statusItem.isVisible = !hide
-    }
-
-    @objc private func toggleClickThrough() {
-        if !panel.ignoresMouseEvents && UserDefaults.standard.bool(forKey: "hideMenuBarIcon") {
-            NSSound.beep()   // with the icon hidden, click-through would lock the menu away
-            return
-        }
-        panel.ignoresMouseEvents.toggle()
-        clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
     }
 }
 
